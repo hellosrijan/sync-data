@@ -44,6 +44,16 @@ class Result:
 
 
 def apply(change: Change) -> Result:
+    """
+    Whether a change comes from the portal or from Salesforce, apply() must be fully atomic to maintain data consistency:
+        1. Deduplication Check: It records the incoming event_id in ChangeEvent. If another thread/request tries to process the exact same event concurrently, 
+                                the unique database constraint triggers an IntegrityError, which rolls back safely.
+        2. Row Locking: It acquires a pessimistic database lock (SELECT ... FOR UPDATE) on the target record (_lock_record) 
+                                so concurrent webhooks or portal edits cannot race and corrupt state or lose field updates.
+        3. Audit History & State Integrity: Writing history (FieldChange), updating field metadata (field_meta), updating the record, 
+                                and upserting into the outbox must all succeed together or fail together. If an exception occurs halfway through, 
+                                the transaction rolls back entirely, preventing partial/corrupted sync states.
+    """
     with transaction.atomic():
         try:
             # Savepoint, so a duplicate's IntegrityError doesn't poison the outer transaction.
@@ -54,9 +64,10 @@ def apply(change: Change) -> Result:
 
         record, created = _lock_record(change)
 
+        #  Returns True if the event comes from Salesforce (SF_SOURCES) and the actor matches our designated integration user 
         if _is_echo(change):
             for name, value in change.fields.items():
-                _write_history(change, record, name, value, FieldChange.Status.ECHO)
+                _write_history(change, record, name, value, FieldChange.Status.ECHO) # Logs who made the change, when it occurred, its source, and its status 
                 if _is_newer(change, record, name):  # don't let a late echo overwrite a newer real value
                     meta = record.field_meta.get(name, {})
                     meta["sf_value"] = value
@@ -80,7 +91,7 @@ def apply(change: Change) -> Result:
         if created or applied_fields:
             if isinstance(record, Contact) and record.customer_salesforce_id is None:
                 record.customer_salesforce_id = ""
-            record.save()
+            record.save() # Save the record in the change type model.
             if change.object_type == "Customer" and record.salesforce_id:
                 # When customer arrives, link waiting contacts (build-plan 3.1.4)
                 Contact.objects.filter(
@@ -109,8 +120,8 @@ def _is_echo(change: Change) -> bool:
 
 def _lock_record(change: Change) -> tuple[Any, bool]:
     """Return (record, created). The row is locked FOR UPDATE until the transaction ends."""
-    model = MODELS[change.object_type]
-    qs = model.objects.select_for_update()
+    model = MODELS[change.object_type] # Customer or Contact model based on the change.object_type
+    qs = model.objects.select_for_update() # Locks `MODELS` DB row untill the current transaction finishes.
     try:
         if change.source == "portal":
             return qs.get(pk=change.record_ref), False
@@ -146,6 +157,7 @@ def _is_newer(change: Change, record: Any, name: str) -> bool:
 
 
 def _write_history(change: Change, record: Any, name: str, value: Any, status: str) -> None:
+    """Create a FieldChange audit log entry for the given field modification."""
     if value is None:
         val_str = None
     elif isinstance(value, Customer):
@@ -167,6 +179,12 @@ def _write_history(change: Change, record: Any, name: str, value: Any, status: s
 
 
 def _apply_field(change: Change, record: Any, name: str, value: Any) -> None:
+    """Apply a field change to a record, updating its metadata and model attributes.
+
+    Handles special logic for Contact.customer relationships from both Salesforce
+    and portal sources, maintains field metadata (timestamps, sources, sf_values),
+    and sets Django model attributes while handling null constraints.
+    """
     old = record.field_meta.get(name, {})
     meta = {"at": change.occurred_at.isoformat(), "source": change.source, "by": change.actor}
     if change.source in SF_SOURCES:
@@ -212,6 +230,7 @@ def _apply_field(change: Change, record: Any, name: str, value: Any) -> None:
 
 
 def _upsert_outbox_row(object_type: str, record_id: int, applied_fields: list[str], operation: str) -> None:
+    """Create or update an outbox row for pending outbound sync operations."""
     row, created = Outbox.objects.get_or_create(
         object_type=object_type,
         record_id=record_id,

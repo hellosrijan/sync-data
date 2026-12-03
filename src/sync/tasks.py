@@ -100,8 +100,28 @@ def _claim_due_row(now: datetime) -> Optional[Outbox]:
 
 @dramatiq.actor(max_retries=0)
 def send_outbound(max_rows: int = 50, client: Optional[SalesforceClient] = None, limiter: Optional[RateLimiter] = None) -> int:
-    """Outbound sync worker: claims due Outbox rows under rate limiter (design §6, build-plan 5.3)."""
-    state_val = get_salesforce_state()
+    """Outbound sync worker: claims due Outbox rows under rate limiter (design §6, build-plan 5.3).
+
+    This Dramatiq actor processes pending outbound outbox records and synchronizes them
+    with Salesforce. It performs the following steps for up to `max_rows`:
+    1. Checks if Salesforce status is down; skips processing if unavailable.
+    2. Sequentially claims pending outbox rows using pessimistic locking (`select_for_update(skip_locked=True)`).
+    3. Validates the target model and existence of the associated record.
+    4. Acquires tokens from a rate limiter to respect API rate limits.
+    5. Dispatches create/upsert or update operations to Salesforce using the provided client.
+    6. Handles outcomes via `_handle_outcome`, managing successes, retries, and error states.
+    7. Automatically chains/reschedules another task execution if the batch hits `max_rows`
+       and additional pending rows exist.
+
+    Args:
+        max_rows: Maximum number of outbox rows to process in this task execution batch.
+        client: Optional SalesforceClient instance (created default if None).
+        limiter: Optional RateLimiter instance (acquired default if None).
+
+    Returns:
+        The total number of outbox records processed during this run.
+    """
+    state_val = get_salesforce_state() # Salesforce sync state.
     if state_val.get("status") == "down":
         logger.info("Salesforce is down; skipping outbound send.")
         return 0
